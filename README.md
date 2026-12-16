@@ -14,9 +14,9 @@ A PLC-example is included in the repository under the "CNC Project 4 Axis and Sp
 
 1. Download this repository and place it in your desired engineering project folder location.
 
-2. If you need a PLC example, open the "CNC Project 4 Axis and Spindle"-example PLC-project and configure the CNC-file path:
-![](CNC_FilePath_Config.png)  
-
+2. If you need a PLC example, open the "CNC Project 4 Axis and Spindle"-example PLC-project, configure the CNC-file path:
+![](CNC_FilePath_Config.png) 
+      - Activate the configuration.
   
 3. For the HMI, run `TwinCAT-HMI-CNC\downloadPackages.ps1` to download the required TcPkg packages.
       - This script will install the required TcPkg packages for the TwinCAT HMI CNC project.
