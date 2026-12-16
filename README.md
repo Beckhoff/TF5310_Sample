@@ -14,9 +14,18 @@ A PLC-example is included in the repository under the "CNC Project 4 Axis and Sp
 
 1. Download this repository and place it in your desired engineering project folder location.
 
-2. Run `TwinCAT-HMI-CNC\downloadPackages.ps1` to install the required TcPkg packages.
-      - The script installs the TcHMI Engineering Workload, offers newer versions of the project packages from all active TcPkg feeds (updating the project configuration if accepted), and then installs the remaining required packages.
-      - If only a newer version of a package pinned in `packages.config` is installed, the script asks once whether to downgrade: **y** installs the pinned version, **n** skips it and keeps the newer one.
+2. If you need a PLC example, open the "CNC Project 4 Axis and Spindle"-example PLC-project and configure the CNC-file path:
+![](CNC_FilePath_Config.png)  
+
+  
+3. For the HMI, run `TwinCAT-HMI-CNC\downloadPackages.ps1` to download the required TcPkg packages.
+      - This script will install the required TcPkg packages for the TwinCAT HMI CNC project.
+      - It will have different options: 
+         1. Install required TcPkg packages, as in current example configured, for the TwinCAT HMI CNC project. (Recommended)
+         2. Update existing TcPkg packages to the latest versions available in the configured feeds.
+         3. Revert changes made from second option (update existing TcPkg packages) if it has run once before, and install configured packages.
+      - It will not update the HMI Engineering workload, but installs it if missing.
+      
       - To run it, right-click the script in File Explorer, select **Copy as path**, and run the following in a PowerShell window. Replace the example path, including its quotes, with the copied path:
 
         ```powershell
@@ -27,12 +36,12 @@ A PLC-example is included in the repository under the "CNC Project 4 Axis and Sp
 
       - Follow the prompts to complete the installation.
 
-3. Open the TwinCAT HMI CNC project in Visual Studio or TwinCAT XAE.
+4. Open the TwinCAT HMI CNC project in Visual Studio or TwinCAT XAE.
       - Navigate to the project folder where you placed this repository.
       - Open the solution file (*.sln) to load the project.
       - Ensure that all required TcPkg packages are correctly installed and referenced in the project.
 
-4. Use the TwinCAT HMI CNC project like you would with any other TwinCAT HMI project.
+5. Use the TwinCAT HMI CNC project like you would with any other TwinCAT HMI project.
       - LiveView, Publish, User-/Permission management, and other standard TwinCAT HMI functionalities.
 
 ### Refer to the TwinCAT HMI/CNC documentation for detailed guidance on using specific features and functionalities within the project.

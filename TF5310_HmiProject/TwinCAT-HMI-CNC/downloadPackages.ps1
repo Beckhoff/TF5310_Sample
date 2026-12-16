@@ -7,21 +7,22 @@ $ErrorActionPreference = 'Stop'
 Write-Host 'Starting package installation...'
 Write-Host
 
-function Read-YesNo {
-	param([string]$Prompt)
+function Read-Choice {
+	param([string]$Prompt, [string[]]$Choices)
 
-	do {
-		$answer = Read-Host $Prompt
-		if ($null -eq $answer) {
-			throw 'Input ended before a yes/no answer was provided.'
+	Write-Host "$Prompt " -NoNewline
+	while ($true) {
+		$key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+		if ($key.VirtualKeyCode -eq 27) {
+			Write-Host 'Esc'
+			throw [System.OperationCanceledException]::new('Cancelled by user.')
 		}
-		$answer = $answer.Trim()
-		if ($answer -notmatch '\A(?i:y|yes|n|no)\z') {
-			Write-Host 'Please enter y or n.'
+		$answer = ([string]$key.Character).ToLowerInvariant()
+		if ($Choices -contains $answer) {
+			Write-Host $answer
+			return $answer
 		}
-	} while ($answer -notmatch '\A(?i:y|yes|n|no)\z')
-
-	return $answer -match '\A(?i:y|yes)\z'
+	}
 }
 
 function Get-InstalledTcpkgPackage {
@@ -45,6 +46,19 @@ function Test-InstalledTcpkgPackage {
 	$matchingPackages = @(Get-InstalledTcpkgPackage -PackageName $PackageName |
 		Where-Object { $_.Version -eq $PackageVersion })
 	return $matchingPackages.Count -gt 0
+}
+
+function Get-TcpkgInstallPlan {
+	param([string[]]$InstallArguments)
+
+	$dryRunJson = & tcpkg @InstallArguments --dry-run --as-json
+	if ($LASTEXITCODE -ne 0) {
+		throw "Package installation preflight failed (exit $LASTEXITCODE): $($dryRunJson -join ' ')"
+	}
+	$dryRunText = $dryRunJson -join "`n"
+	if (-not [string]::IsNullOrWhiteSpace($dryRunText)) {
+		ConvertFrom-Json -InputObject $dryRunText -ErrorAction Stop
+	}
 }
 
 function Compare-TcpkgVersion {
@@ -102,17 +116,28 @@ function Test-PrereleaseVersion {
 function Get-LatestTcpkgVersion {
 	param(
 		[string]$PackageName,
+		[string]$ConfiguredVersion,
 		[bool]$IncludePrereleases
 	)
 
 	# all active feeds count, dev feeds too
-	$listArguments = @('list', $PackageName, '--exact', '--all-sources', '--as-json')
+	$listArguments = @('list', $PackageName, '--exact', '--all', '--all-sources', '--as-json')
 	if ($IncludePrereleases) {
 		$listArguments += '--include-prereleases'
 	}
-	$availablePackagesJson = & tcpkg @listArguments
-	if ($LASTEXITCODE -ne 0) {
-		throw "tcpkg list failed for $PackageName (exit $LASTEXITCODE): $($availablePackagesJson -join ' ')"
+	# Capture tcpkg's error output without allowing native stderr to abort the lookup.
+	$previousErrorActionPreference = $ErrorActionPreference
+	$ErrorActionPreference = 'Continue'
+	$PSNativeCommandUseErrorActionPreference = $false
+	try {
+		$availablePackagesJson = & tcpkg @listArguments 2>&1
+		$listExitCode = $LASTEXITCODE
+	}
+	finally {
+		$ErrorActionPreference = $previousErrorActionPreference
+	}
+	if ($listExitCode -ne 0) {
+		throw "tcpkg list failed for $PackageName (exit $listExitCode): $($availablePackagesJson -join ' ')"
 	}
 
 	$availablePackagesText = $availablePackagesJson -join "`n"
@@ -121,6 +146,8 @@ function Get-LatestTcpkgVersion {
 	}
 
 	$latestVersion = $null
+	$configuredMajor = [decimal]($ConfiguredVersion.Split('.')[0])
+	$newerMajorFound = $false
 	foreach ($availablePackage in @(($availablePackagesText | ConvertFrom-Json -ErrorAction Stop) |
 		Where-Object { $_.Id -eq $PackageName })) {
 		$version = $availablePackage.Version
@@ -132,9 +159,19 @@ function Get-LatestTcpkgVersion {
 		if (-not $IncludePrereleases -and (Test-PrereleaseVersion -Version $version)) {
 			continue
 		}
+		$major = [decimal]($version.Split('.')[0])
+		if ($major -ne $configuredMajor) {
+			if ($major -gt $configuredMajor) {
+				$newerMajorFound = $true
+			}
+			continue
+		}
 		if ($null -eq $latestVersion -or (Compare-TcpkgVersion -Left $version -Right $latestVersion) -gt 0) {
 			$latestVersion = $version
 		}
+	}
+	if ($newerMajorFound) {
+		Write-Warning "Major version change available for $PackageName; keeping major version $configuredMajor."
 	}
 	return $latestVersion
 }
@@ -152,16 +189,35 @@ function Test-NuGetPackageAvailable {
 		[string]$PackageVersion
 	)
 
-	# without the local feed there is nothing to check against
+	if ($PackageId -cnotmatch '\A[A-Za-z0-9_.-]+\z' -or -not (Test-ExactVersion -Version $PackageVersion)) {
+		throw "Invalid NuGet package identity: ${PackageId}=$PackageVersion."
+	}
 	$feedDirectory = Get-NuGetFeedDirectory
-	if (-not $feedDirectory -or -not (Test-Path -LiteralPath $feedDirectory -PathType Container)) {
+	if ($feedDirectory -and (Test-Path -LiteralPath (Join-Path $feedDirectory "$PackageId.$PackageVersion.nupkg") -PathType Leaf)) {
 		return $true
 	}
-	# the version becomes part of a file name
-	if (-not (Test-ExactVersion -Version $PackageVersion)) {
-		return $false
+
+	$cacheDirectory = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE '.nuget\packages' }
+	$packageDirectory = Join-Path (Join-Path $cacheDirectory $PackageId.ToLowerInvariant()) $PackageVersion.ToLowerInvariant()
+	$packageFile = "$($PackageId.ToLowerInvariant()).$($PackageVersion.ToLowerInvariant()).nupkg"
+	if (Test-Path -LiteralPath (Join-Path $packageDirectory $packageFile) -PathType Leaf) {
+		return $true
 	}
-	return Test-Path -LiteralPath (Join-Path $feedDirectory "$PackageId.$PackageVersion.nupkg") -PathType Leaf
+
+	# Public HMI and TypeScript NuGet packages can also be restored from nuget.org.
+	$packageIdLower = $PackageId.ToLowerInvariant()
+	$versionLower = $PackageVersion.ToLowerInvariant()
+	$uri = "https://api.nuget.org/v3-flatcontainer/$packageIdLower/$versionLower/$packageIdLower.$versionLower.nupkg"
+	try {
+		$response = Invoke-WebRequest -Uri $uri -Method Head -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop
+		return $response.StatusCode -eq 200
+	}
+	catch {
+		if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {
+			return $false
+		}
+		throw "Could not check NuGet availability for ${PackageId}=${PackageVersion}: $($_.Exception.Message)"
+	}
 }
 
 # ISO-8859-1 maps every byte to one char, so files can be edited as text without touching other bytes (BOM, encoding, line endings)
@@ -197,9 +253,35 @@ function Get-PackagesConfigVersions {
 
 	$versions = @{}
 	foreach ($package in $document.SelectNodes('/packages/package')) {
-		$versions[$package.GetAttribute('id')] = $package.GetAttribute('version')
+		$id = $package.GetAttribute('id')
+		if ([string]::IsNullOrWhiteSpace($id) -or $versions.ContainsKey($id)) {
+			throw "Invalid or duplicate package id in packages.config: '$id'"
+		}
+		$versions[$id] = $package.GetAttribute('version')
 	}
 	return $versions
+}
+
+function Save-InitialPackageVersions {
+	param([string]$Path, [byte[]]$Content)
+
+	$tempPath = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+	try {
+		$stream = [System.IO.File]::Open($tempPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+		try {
+			$stream.Write($Content, 0, $Content.Length)
+			$stream.Flush()
+		}
+		finally {
+			$stream.Dispose()
+		}
+		[System.IO.File]::Move($tempPath, $Path)
+	}
+	finally {
+		if ([System.IO.File]::Exists($tempPath)) {
+			[System.IO.File]::Delete($tempPath)
+		}
+	}
 }
 
 function Get-ProjectVersionUpdatePlan {
@@ -300,6 +382,12 @@ function Get-ProjectVersionUpdatePlan {
 function Save-ProjectVersionUpdatePlan {
 	param([object[]]$Plan)
 
+	foreach ($file in $Plan) {
+		if ($byteEncoding.GetString([System.IO.File]::ReadAllBytes($file.Path)) -cne $byteEncoding.GetString($file.OriginalBytes)) {
+			throw "$($file.Name) changed while planning package operations; project files were not updated."
+		}
+	}
+
 	$attemptedFiles = [System.Collections.Generic.List[object]]::new()
 	$completed = $false
 	try {
@@ -396,280 +484,354 @@ foreach ($tcpkgName in $installVersions.Keys) {
 	}
 }
 
-$installFailures = [System.Collections.Generic.List[string]]::new()
+$configPath = (Resolve-Path -LiteralPath $PackagesConfigPath).ProviderPath
+$initialConfigPath = "$configPath.initial"
+$initialInstallVersions = [ordered]@{}
+$initialSnapshotExists = [System.IO.File]::Exists($initialConfigPath)
+$initialSnapshotError = $null
+if ($initialSnapshotExists) {
+	try {
+		$initialVersions = Get-PackagesConfigVersions -Content ([System.IO.File]::ReadAllBytes($initialConfigPath))
+		if ($initialVersions.Count -ne $packageVersions.Count) {
+			throw 'The initial snapshot has a different package list.'
+		}
+		foreach ($packageId in $packageVersions.Keys) {
+			if (-not $initialVersions.ContainsKey($packageId) -or -not (Test-ExactVersion -Version $initialVersions[$packageId])) {
+				throw "The initial snapshot is missing a valid version for $packageId."
+			}
+			$tcpkgName = $packageMapping[$packageId]
+			$initialVersion = $initialVersions[$packageId]
+			if ($initialInstallVersions.Contains($tcpkgName) -and $initialInstallVersions[$tcpkgName] -cne $initialVersion) {
+				throw "The initial snapshot has conflicting versions for $tcpkgName."
+			}
+			$initialInstallVersions[$tcpkgName] = $initialVersion
+		}
+	}
+	catch {
+		$initialSnapshotError = $_.Exception.Message
+		Write-Warning "Cannot use the initial package snapshot: $initialSnapshotError"
+	}
+}
+
 $workloadName = 'TE2000.HMIEngineering.XAE'
-Write-Host "Checking latest version of $workloadName"
-try {
-	$installedWorkloadJson = & tcpkg list --installed --exact $workloadName --as-json
+Write-Host "Checking $workloadName"
+$installedWorkload = @(Get-InstalledTcpkgPackage -PackageName $workloadName)
+if ($installedWorkload.Count -eq 0) {
+	$null = Read-Choice "$workloadName is not installed. Install it? [y/Esc]" @('y')
+	$workloadInstallArguments = @('install', '-y', $workloadName)
+	$workloadPlan = @(Get-TcpkgInstallPlan -InstallArguments $workloadInstallArguments)
+	if ($workloadPlan.Count -eq 0) {
+		throw "The $workloadName installation preflight returned no operations."
+	}
+	foreach ($operation in $workloadPlan) {
+		if ($operation.PackageType -eq 'Workload' -and $operation.Operation -ne 'Install') {
+			throw "Installing $workloadName would $($operation.Operation) workload $($operation.Id); no changes were made."
+		}
+	}
+	& tcpkg @workloadInstallArguments
 	if ($LASTEXITCODE -ne 0) {
-		throw "tcpkg list failed (exit $LASTEXITCODE)"
+		throw "Could not install ${workloadName} (exit $LASTEXITCODE)."
 	}
-
-	$installedWorkload = @(($installedWorkloadJson | ConvertFrom-Json -ErrorAction Stop) |
-		Where-Object { $_.Id -eq $workloadName })
-	$workloadAction = $null
-	if ($installedWorkload.Count -gt 0) {
-		$outdatedWorkloadJson = & tcpkg list --outdated --exact $workloadName --as-json
-		if ($LASTEXITCODE -ne 0) {
-			throw "tcpkg list --outdated failed (exit $LASTEXITCODE)"
-		}
-
-		$outdatedWorkload = @(($outdatedWorkloadJson | ConvertFrom-Json -ErrorAction Stop) |
-			Where-Object { $_.Id -eq $workloadName })
-		if ($outdatedWorkload.Count -gt 0) {
-			if (Read-YesNo "A newer $workloadName version is available. Update it? [y/n]") {
-				Write-Host "Updating $workloadName to the latest version"
-				& tcpkg upgrade -y $workloadName
-				$workloadAction = 'upgrade'
-			}
-			else {
-				Write-Host "Keeping the installed $workloadName version"
-			}
-		}
-		else {
-			Write-Host "$workloadName is already up to date"
-		}
-	}
-	else {
-		Write-Host "Installing $workloadName at the latest version"
-		& tcpkg install -y $workloadName
-		$workloadAction = 'install'
-	}
-
-	if ($workloadAction -and $LASTEXITCODE -ne 0) {
-		$installFailures.Add("tcpkg $workloadAction failed for $workloadName (exit $LASTEXITCODE).")
-	}
+	$installedWorkload = @(Get-InstalledTcpkgPackage -PackageName $workloadName)
 }
-catch {
-	$installFailures.Add("Could not install or update ${workloadName}: $($_.Exception.Message)")
+if ($installedWorkload.Count -ne 1) {
+	throw "Expected exactly one installed $workloadName workload; found $($installedWorkload.Count)."
 }
 
-Write-Host
-Write-Host 'Starting project-specific packages...'
-Write-Host
+$workloadJson = & tcpkg show "$workloadName=$($installedWorkload[0].Version)" --installed --as-json
+if ($LASTEXITCODE -ne 0) {
+	throw "Could not read the installed $workloadName dependencies (exit $LASTEXITCODE)."
+}
+$workload = (($workloadJson -join "`n") | ConvertFrom-Json -ErrorAction Stop)
+if ($workload.Id -ne $workloadName -or $workload.Version -ne $installedWorkload[0].Version) {
+	throw "Unexpected installed $workloadName metadata."
+}
+$serverName = 'TwinCAT.HMI.Server.Engineering'
+$serverDependencies = @($workload.PackageDependencies | ForEach-Object { $_.Packages } |
+	Where-Object { $_.Id -eq $serverName })
+if ($serverDependencies.Count -ne 1 -or -not (Test-ExactVersion -Version $serverDependencies[0].Version)) {
+	throw "The installed $workloadName does not specify a single valid $serverName dependency version."
+}
+$serverVersion = $serverDependencies[0].Version
+if ($installVersions.Contains($serverName)) {
+	Write-Host "$workloadName references $serverName=$serverVersion."
+	$installVersions[$serverName] = $serverVersion
+}
 
-# these stay at the configured version and are not checked for newer ones
-$noUpgradePackages = @('TypeScript.Beckhoff')
-$packagesToCheck = @($installVersions.Keys | Where-Object { $noUpgradePackages -notcontains $_ })
-
-# one dot per package in plain text, a progress bar would cover the output above
-Write-Host "Checking $($packagesToCheck.Count) packages for newer versions " -NoNewline
-$latestVersions = [ordered]@{}
-$checkWarnings = [System.Collections.Generic.List[string]]::new()
-foreach ($tcpkgName in $packagesToCheck) {
+$configuredChangesAvailable = $false
+$feedVersions = [ordered]@{}
+$feedChangesAvailable = $false
+$updateCheckFailures = [System.Collections.Generic.List[string]]::new()
+$initialChangesAvailable = $false
+$initialCheckFailures = [System.Collections.Generic.List[string]]::new()
+$runtimeName = 'net.10.0.DesktopRuntime.Beckhoff'
+$runtimeMissing = @(Get-InstalledTcpkgPackage -PackageName $runtimeName).Count -eq 0
+if ($initialSnapshotExists -and -not $initialSnapshotError) {
+	foreach ($packageId in $packageVersions.Keys) {
+		if ($packageVersions[$packageId] -cne $initialVersions[$packageId]) {
+			$initialChangesAvailable = $true
+		}
+	}
+}
+Write-Host
+Write-Host 'Checking installed and available package versions...'
+foreach ($tcpkgName in $installVersions.Keys) {
+	Write-Host "- Checking $tcpkgName"
 	$configuredVersion = $installVersions[$tcpkgName]
-	try {
-		$latestVersion = Get-LatestTcpkgVersion -PackageName $tcpkgName -IncludePrereleases (Test-PrereleaseVersion -Version $configuredVersion)
-		if ($latestVersion -and (Compare-TcpkgVersion -Left $latestVersion -Right $configuredVersion) -gt 0) {
-			$latestVersions[$tcpkgName] = $latestVersion
-		}
-		Write-Host '.' -NoNewline
+	$installedPackages = @(Get-InstalledTcpkgPackage -PackageName $tcpkgName)
+	if (@($installedPackages | Where-Object { $_.Version -eq $configuredVersion }).Count -eq 0) {
+		$configuredChangesAvailable = $true
 	}
-	catch {
-		Write-Host 'x' -NoNewline
-		$checkWarnings.Add("Could not check $tcpkgName for a newer version: $($_.Exception.Message)")
-	}
-}
-Write-Host
-$checkWarnings | ForEach-Object { Write-Warning $_ }
-
-# tcpkg name -> upgrades of the packages.config entries it provides, only filled when the user accepts
-$acceptedUpgrades = [ordered]@{}
-if ($latestVersions.Count -eq 0) {
-	if ($checkWarnings.Count -eq 0) {
-		Write-Host 'No newer package versions available'
-	}
-	Write-Host
-}
-else {
-	$upgradeCandidates = [ordered]@{}
-	foreach ($tcpkgName in $latestVersions.Keys) {
-		$upgradeCandidates[$tcpkgName] = @(foreach ($packageId in @($packageVersions.Keys | Where-Object { $packageMapping[$_] -eq $tcpkgName } | Sort-Object)) {
-			[pscustomobject]@{
-				Id = $packageId
-				OldVersion = $packageVersions[$packageId]
-				NewVersion = $latestVersions[$tcpkgName]
+	if ($initialSnapshotExists -and -not $initialSnapshotError) {
+		$initialVersion = $initialInstallVersions[$tcpkgName]
+		if (@($installedPackages | Where-Object { $_.Version -eq $initialVersion }).Count -eq 0) {
+			$initialChangesAvailable = $true
+			try {
+				$initialMetadataArguments = @('show', "$tcpkgName=$initialVersion", '--as-json')
+				if (Test-PrereleaseVersion -Version $initialVersion) {
+					$initialMetadataArguments += '--include-prereleases'
+				}
+				$initialMetadataJson = & tcpkg @initialMetadataArguments
+				if ($LASTEXITCODE -ne 0) {
+					throw "tcpkg show failed (exit $LASTEXITCODE)."
+				}
+				$initialMetadata = (($initialMetadataJson -join "`n") | ConvertFrom-Json -ErrorAction Stop)
+				if ($initialMetadata.Id -ne $tcpkgName -or $initialMetadata.Version -ne $initialVersion) {
+					throw 'tcpkg returned unexpected package metadata.'
+				}
 			}
-		})
-	}
-
-	try {
-		$previewPlan = @(Get-ProjectVersionUpdatePlan -PackagesConfigPath $PackagesConfigPath -PackageUpgrades @($upgradeCandidates.Values | ForEach-Object { $_ }))
-	}
-	catch {
-		$previewPlan = @()
-		Write-Warning "Newer package versions are available, but the project configuration cannot be updated: $($_.Exception.Message)"
-		Write-Host
-	}
-
-	if ($previewPlan.Count -gt 0) {
-		Write-Host 'These packages have newer versions available:'
-		foreach ($tcpkgName in $latestVersions.Keys) {
-			Write-Host "- $tcpkgName`: $($installVersions[$tcpkgName]) -> $($latestVersions[$tcpkgName])"
-		}
-		Write-Host
-		Write-Host 'To use the newer versions, the project configuration has to be updated as well. These files will be changed:'
-		$previewPlan | ForEach-Object { Write-Host "- $($_.Name)" }
-		Write-Host
-		if (Read-YesNo 'Use the newer versions and update the project configuration? [y/n]') {
-			foreach ($tcpkgName in $latestVersions.Keys) {
-				$acceptedUpgrades[$tcpkgName] = $upgradeCandidates[$tcpkgName]
-				$installVersions[$tcpkgName] = $latestVersions[$tcpkgName]
+			catch {
+				$initialCheckFailures.Add("${tcpkgName}=${initialVersion}: $($_.Exception.Message)")
 			}
 		}
-		else {
-			Write-Host 'Keeping the package versions from packages.config'
-		}
-		Write-Host
 	}
-}
-
-$packageCheckFailures = @{}
-$downgradePackages = [System.Collections.Generic.List[string]]::new()
-foreach ($tcpkgName in $installVersions.Keys) {
-	try {
-		$packageVersion = $installVersions[$tcpkgName]
-		$installedPackages = @(Get-InstalledTcpkgPackage -PackageName $tcpkgName)
-		if (@($installedPackages | Where-Object { $_.Version -eq $packageVersion }).Count -gt 0) {
-			continue
+	if ($tcpkgName -eq $serverName) {
+		if ($packageVersions['Beckhoff.TwinCAT.HMI.Server.Engineering'] -cne $configuredVersion -or
+			@($installedPackages | Where-Object { $_.Version -eq $configuredVersion }).Count -eq 0) {
+			$configuredChangesAvailable = $true
+			$feedChangesAvailable = $true
 		}
-		$newerPackages = @($installedPackages | Where-Object {
-			(Compare-TcpkgVersion -Left $_.Version -Right $packageVersion) -gt 0
-		})
-		if ($newerPackages.Count -gt 0) {
-			$downgradePackages.Add("$tcpkgName`: installed $($newerPackages.Version -join ', '); requested $packageVersion")
-		}
-	}
-	catch {
-		$packageCheckFailures[$tcpkgName] = $true
-		$installFailures.Add("Could not check ${tcpkgName}: $($_.Exception.Message)")
-	}
-}
-
-$allowDowngrade = $false
-if ($downgradePackages.Count -gt 0) {
-	Write-Host "These packages have newer versions installed:"
-	$downgradePackages | ForEach-Object { Write-Host "- $_" }
-	Write-Host
-	$allowDowngrade = Read-YesNo 'Allow all listed downgrades? Newer versions may be replaced if needed. Choose y to allow downgrades. [y/n]'
-	Write-Host
-}
-
-$readyPackages = @{}
-$isFirstInstall = $true
-foreach ($tcpkgName in $installVersions.Keys) {
-	if ($packageCheckFailures.ContainsKey($tcpkgName)) {
 		continue
 	}
-	$packageVersion = $installVersions[$tcpkgName]
-	if (-not $isFirstInstall) {
-		Write-Host
-	}
-	$isFirstInstall = $false
 	try {
-		$installedPackages = @(Get-InstalledTcpkgPackage -PackageName $tcpkgName)
-		if (@($installedPackages | Where-Object { $_.Version -eq $packageVersion }).Count -gt 0) {
-			Write-Host "$tcpkgName=$packageVersion is already installed"
-			$readyPackages[$tcpkgName] = $true
-			continue
+		$latestVersion = Get-LatestTcpkgVersion -PackageName $tcpkgName -ConfiguredVersion $configuredVersion -IncludePrereleases (Test-PrereleaseVersion -Version $configuredVersion)
+		if (-not $latestVersion) {
+			throw "No available version was found in major version $($configuredVersion.Split('.')[0])."
 		}
-
-		$newerPackages = @($installedPackages | Where-Object {
-			(Compare-TcpkgVersion -Left $_.Version -Right $packageVersion) -gt 0
-		})
-		if ($newerPackages.Count -gt 0 -and -not $allowDowngrade) {
-			Write-Host "Skipping $tcpkgName=$packageVersion because a newer version is installed and downgrades were not approved"
-			continue
+		$feedVersions[$tcpkgName] = $latestVersion
+		if ($latestVersion -cne $configuredVersion -or
+			@($installedPackages | Where-Object { $_.Version -eq $latestVersion }).Count -eq 0) {
+			$feedChangesAvailable = $true
 		}
-
-		Write-Host "Installing $tcpkgName=$packageVersion"
-		$installArguments = @('install', '-y', "$tcpkgName=$packageVersion")
-		if ($allowDowngrade) {
-			$installArguments += '--allow-downgrade'
-		}
-		& tcpkg @installArguments
-		if ($LASTEXITCODE -ne 0) {
-			throw "tcpkg install failed (exit $LASTEXITCODE). Check configured tcpkg sources and package availability."
-		}
-		if (-not (Test-InstalledTcpkgPackage -PackageName $tcpkgName -PackageVersion $packageVersion)) {
-			throw "tcpkg install completed but the requested version is not installed."
-		}
-		$readyPackages[$tcpkgName] = $true
 	}
 	catch {
-		$installFailures.Add("Could not install ${tcpkgName}=${packageVersion}: $($_.Exception.Message)")
+		$updateCheckFailures.Add("${tcpkgName}: $($_.Exception.Message)")
 	}
 }
 
-if ($acceptedUpgrades.Count -gt 0) {
-	Write-Host
-	$appliedUpgrades = @()
-	foreach ($tcpkgName in $acceptedUpgrades.Keys) {
-		$packageUpgrades = $acceptedUpgrades[$tcpkgName]
-		$oldVersion = $packageUpgrades[0].OldVersion
-		$newVersion = $packageUpgrades[0].NewVersion
-
-		$keepReason = $null
-		if (-not $readyPackages.ContainsKey($tcpkgName)) {
-			$keepReason = "$newVersion is not installed"
+$updateCheckFailures | ForEach-Object { Write-Warning "Could not check for package updates: $_" }
+$initialCheckFailures | ForEach-Object { Write-Warning "Could not check an initial package version: $_" }
+$updatesAvailable = $feedChangesAvailable -and $updateCheckFailures.Count -eq 0
+$revertAvailable = $initialSnapshotExists -and -not $initialSnapshotError -and
+	$initialChangesAvailable -and $initialCheckFailures.Count -eq 0
+$choices = [System.Collections.Generic.List[string]]::new()
+Write-Host
+Write-Host 'Choose package operation:'
+if ($installVersions.Contains($serverName)) {
+	Write-Host '  Options 1 and 2 follow the installed workload for Engineering Server; option 3 restores its initial version.'
+}
+if ($configuredChangesAvailable) {
+	Write-Host '  1: Install the configured versions (Recommended)'
+	$choices.Add('1')
+}
+else {
+	Write-Host '  1: Install the configured versions (Recommended) (already matching)' -ForegroundColor DarkGray
+}
+if ($updatesAvailable) {
+	Write-Host '  2: Use newest feed versions within the current major version'
+	$choices.Add('2')
+}
+elseif ($updateCheckFailures.Count -gt 0) {
+	Write-Host '  2: Use newest feed versions within the current major version (update check failed)' -ForegroundColor DarkGray
+}
+else {
+	Write-Host '  2: Use newest feed versions within the current major version (already matching)' -ForegroundColor DarkGray
+}
+if ($revertAvailable) {
+	Write-Host '  3: Revert to initial package versions'
+	$choices.Add('3')
+}
+elseif (-not $initialSnapshotExists) {
+	Write-Host '  3: Revert to initial package versions (no initial snapshot yet)' -ForegroundColor DarkGray
+}
+elseif ($initialSnapshotError -or $initialCheckFailures.Count -gt 0) {
+	Write-Host '  3: Revert to initial package versions (initial versions unavailable)' -ForegroundColor DarkGray
+}
+else {
+	Write-Host '  3: Revert to initial package versions (already matching)' -ForegroundColor DarkGray
+}
+$mode = $null
+if ($choices.Count -eq 0) {
+	if ($initialSnapshotError -or $initialCheckFailures.Count -gt 0) {
+		throw 'No package action is available because a package check failed.'
+	}
+	if (-not $runtimeMissing) {
+		if ($updateCheckFailures.Count -gt 0) {
+			Write-Host 'Configured package versions are installed. Newer versions could not be checked; no changes were made.'
 		}
 		else {
-			# the NuGet packages need the version of the tcpkg package, check that before writing it into the project
-			$missingPackages = @($packageUpgrades | Where-Object { -not (Test-NuGetPackageAvailable -PackageId $_.Id -PackageVersion $_.NewVersion) } | ForEach-Object { $_.Id })
-			if ($missingPackages.Count -gt 0) {
-				$keepReason = "version $newVersion of $($missingPackages -join ', ') was not found in $(Get-NuGetFeedDirectory)"
-				$installFailures.Add("$tcpkgName=$newVersion is installed, but $keepReason.")
-			}
+			Write-Host 'All packages are already matching; no changes are needed.'
 		}
-
-		if (-not $keepReason) {
-			$appliedUpgrades += $packageUpgrades
-			continue
-		}
-
-		Write-Host "Keeping $tcpkgName=$oldVersion in the project configuration because $keepReason"
-		# the version that stays in packages.config has to be installed, otherwise the project can not be restored
-		try {
-			if (-not (Test-InstalledTcpkgPackage -PackageName $tcpkgName -PackageVersion $oldVersion)) {
-				$installFailures.Add("${tcpkgName}=${oldVersion} stays in packages.config but is not installed. Run the script again and answer y to retry the upgrade or n to install $oldVersion.")
-			}
-		}
-		catch {
-			$installFailures.Add("Could not check whether ${tcpkgName}=${oldVersion} is installed: $($_.Exception.Message)")
-		}
+		return
 	}
+	Write-Host "Project packages are already matching; installing $runtimeName."
+}
+else {
+	$mode = Read-Choice "Select [$($choices -join '/')/Esc]:" @($choices)
+}
 
-	if ($appliedUpgrades.Count -gt 0) {
-		try {
-			$finalPlan = @(Get-ProjectVersionUpdatePlan -PackagesConfigPath $PackagesConfigPath -PackageUpgrades $appliedUpgrades)
-			Save-ProjectVersionUpdatePlan -Plan $finalPlan
-			Write-Host 'Updated the project configuration to the newer package versions:'
-			$appliedUpgrades | ForEach-Object { Write-Host "- $($_.Id): $($_.OldVersion) -> $($_.NewVersion)" }
-			Write-Host
-			Write-Host 'Changed files:'
-			$finalPlan | ForEach-Object { Write-Host "- $($_.Name)" }
-			Write-Host
-			Write-Host 'Reload the project in Visual Studio or TwinCAT XAE if it is open.'
-		}
-		catch {
-			$installFailures.Add("Could not update the project configuration: $($_.Exception.Message)")
-		}
+Write-Host
+Write-Host 'Preparing package changes...'
+if ($mode -eq '2') {
+	foreach ($tcpkgName in $feedVersions.Keys) {
+		$installVersions[$tcpkgName] = $feedVersions[$tcpkgName]
+	}
+}
+elseif ($mode -eq '3') {
+	foreach ($tcpkgName in $initialInstallVersions.Keys) {
+		$installVersions[$tcpkgName] = $initialInstallVersions[$tcpkgName]
 	}
 }
 
-if ($installFailures.Count -gt 0) {
-	throw "One or more tcpkg installs or project updates failed:`n- $($installFailures -join "`n- ")"
+$packageUpgrades = @()
+foreach ($packageId in $packageVersions.Keys) {
+	$tcpkgName = $packageMapping[$packageId]
+	if ($packageVersions[$packageId] -cne $installVersions[$tcpkgName]) {
+		$packageUpgrades += [pscustomobject]@{
+			Id = $packageId
+			OldVersion = $packageVersions[$packageId]
+			NewVersion = $installVersions[$tcpkgName]
+		}
+	}
 }
+$projectPlan = @()
+if ($packageUpgrades.Count -gt 0) {
+	$projectPlan = @(Get-ProjectVersionUpdatePlan -PackagesConfigPath $PackagesConfigPath -PackageUpgrades $packageUpgrades)
+	if ($initialSnapshotError) {
+		throw "Cannot change project versions without a valid initial package snapshot: $initialSnapshotError"
+	}
+	if (-not $initialSnapshotExists) {
+		$configPlan = @($projectPlan | Where-Object { $_.Path -eq $configPath })
+		if ($configPlan.Count -ne 1) {
+			throw 'Could not identify the original packages.config for the initial snapshot.'
+		}
+		Save-InitialPackageVersions -Path $initialConfigPath -Content $configPlan[0].OriginalBytes
+		$initialSnapshotExists = $true
+		Write-Host "Saved initial package versions to $initialConfigPath"
+	}
 }
-catch {
+
+$packagesToInstall = [System.Collections.Generic.List[string]]::new()
+$allowDowngrade = $false
+if (@(Get-InstalledTcpkgPackage -PackageName $runtimeName).Count -eq 0) {
+	$packagesToInstall.Add($runtimeName)
+}
+foreach ($tcpkgName in $installVersions.Keys) {
+	Write-Host "- Checking installation requirements for $tcpkgName"
+	$packageVersion = $installVersions[$tcpkgName]
+	$installedPackages = @(Get-InstalledTcpkgPackage -PackageName $tcpkgName)
+	if (@($installedPackages | Where-Object { $_.Version -eq $packageVersion }).Count -gt 0) {
+		continue
+	}
+	$newerPackages = @($installedPackages | Where-Object {
+		(Compare-TcpkgVersion -Left $_.Version -Right $packageVersion) -gt 0
+	})
+	if ($newerPackages.Count -gt 0) {
+		$metadataJson = & tcpkg show "$tcpkgName=$packageVersion" --as-json
+		if ($LASTEXITCODE -ne 0) {
+			throw "tcpkg show failed for ${tcpkgName}=$packageVersion (exit $LASTEXITCODE)."
+		}
+		$metadata = (($metadataJson -join "`n") | ConvertFrom-Json -ErrorAction Stop)
+		if ($metadata.Id -ne $tcpkgName -or $metadata.Version -ne $packageVersion) {
+			throw "Unexpected metadata for ${tcpkgName}=$packageVersion."
+		}
+		if (@($metadata.Tags -split '[\s,;]+') -notcontains 'AllowMultipleVersions') {
+			$allowDowngrade = $true
+		}
+	}
+	$packagesToInstall.Add("$tcpkgName=$packageVersion")
+}
+
+if ($packagesToInstall.Count -gt 0) {
+	$installArguments = @('install', '-y') + @($packagesToInstall)
+	if ($allowDowngrade) {
+		$installArguments += '--allow-downgrade'
+	}
 	Write-Host
-	Write-Host "Package download failed: $($_.Exception.Message)" -ForegroundColor Red
+	Write-Host 'Checking the planned package operations with tcpkg...'
+	$operations = @(Get-TcpkgInstallPlan -InstallArguments $installArguments)
+	if ($operations.Count -eq 0) {
+		throw 'The package installation preflight returned no operations; recheck installed packages and try again.'
+	}
+	foreach ($operation in $operations) {
+		if ($operation.Id -eq $workloadName -or $operation.PackageType -eq 'Workload' -or
+			($installVersions.Contains($operation.Id) -and $operation.Version -ne $installVersions[$operation.Id])) {
+			throw "Package preflight would change $($operation.Id) to $($operation.Version), contrary to the installed workload. No project packages were installed."
+		}
+		if ($operation.InstalledVersion -and $operation.Version -and
+			(Test-ExactVersion -Version $operation.InstalledVersion) -and (Test-ExactVersion -Version $operation.Version) -and
+			$operation.InstalledVersion.Split('.')[0] -ne $operation.Version.Split('.')[0]) {
+			throw "Major version change for $($operation.Id): $($operation.InstalledVersion) -> $($operation.Version). No project packages were installed."
+		}
+	}
 	Write-Host
-	Read-Host 'Press Enter to close'
-	throw
+	Write-Host 'Package operations:'
+	$operations | ForEach-Object { Write-Host "- $($_.Operation) $($_.Id) $($_.Version)" }
+	Write-Host
+	Write-Host 'Installing planned packages...'
+	& tcpkg @installArguments
+	if ($LASTEXITCODE -ne 0) {
+		throw "Package installation failed (exit $LASTEXITCODE). Some package operations may already have completed; review tcpkg output and retry."
+	}
+}
+
+Write-Host
+Write-Host 'Verifying package versions...'
+if (@(Get-InstalledTcpkgPackage -PackageName $runtimeName).Count -eq 0) {
+	throw "Required package $runtimeName is not installed; project files were not updated."
+}
+foreach ($tcpkgName in $installVersions.Keys) {
+	Write-Host "- Verifying $tcpkgName"
+	if (-not (Test-InstalledTcpkgPackage -PackageName $tcpkgName -PackageVersion $installVersions[$tcpkgName])) {
+		throw "Requested package ${tcpkgName}=$($installVersions[$tcpkgName]) is not installed; project files were not updated."
+	}
+}
+foreach ($upgrade in $packageUpgrades) {
+	if (-not (Test-NuGetPackageAvailable -PackageId $upgrade.Id -PackageVersion $upgrade.NewVersion)) {
+		throw "NuGet package $($upgrade.Id)=$($upgrade.NewVersion) was not found in the local feed, cache or nuget.org; project files were not updated."
+	}
+}
+if ($projectPlan.Count -gt 0) {
+	Write-Host
+	Write-Host 'Updating project files...'
+	Save-ProjectVersionUpdatePlan -Plan $projectPlan
+	Write-Host 'Updated project files:'
+	$projectPlan | ForEach-Object { Write-Host "- $($_.Name)" }
+	Write-Host 'Reload the project in Visual Studio or TwinCAT XAE if it is open.'
 }
 
 Write-Host
 Write-Host 'Package download completed.'
-Write-Host
-Read-Host 'Press Enter to close'
+}
+catch [System.OperationCanceledException] {
+	Write-Host 'Package operation cancelled.'
+}
+catch {
+	Write-Host
+	Write-Host "Package download failed: $($_.Exception.Message)" -ForegroundColor Red
+	throw
+}
+finally {
+	Write-Host
+	$null = Read-Host 'Press Enter to close'
+}
